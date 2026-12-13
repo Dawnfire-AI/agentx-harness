@@ -684,7 +684,11 @@ class TrajectorySource(ConversationSource):
             != ConversationContextMode.DELTAS_WITHOUT_RESPONSES
         ):
             return
-        if not any(state.next_turn_index > 0 for state in snapshot.states):
+        if not any(
+            state.next_turn_index > 0
+            and not self._seeds_recorded_responses(state.conversation_id)
+            for state in snapshot.states
+        ):
             return
         self._warned_live_delta_snapshot = True
         _logger.warning(
@@ -695,6 +699,13 @@ class TrajectorySource(ConversationSource):
             "in-flight subagents, but prompt fidelity for those skipped-prefix "
             "sessions remains limited unless the dataset provides responses.",
             root_id,
+        )
+
+    def _seeds_recorded_responses(self, conversation_id: str) -> bool:
+        """Whether the session can seed skipped turns from recorded responses."""
+        metadata = self._metadata_lookup.get(conversation_id)
+        return metadata is not None and any(
+            turn.has_recorded_prior_response for turn in metadata.turns
         )
 
     def _snapshot_for(
