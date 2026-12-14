@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -155,6 +156,46 @@ def _end_to_start_delay_ms(
         else 0.0
     )
     return max(0.0, start_to_start_ms - api_ms)
+
+
+def _live_turn_fields(t_dict: Mapping[str, Any]) -> dict[str, Any]:
+    """Live-response Turn kwargs shipped back from a parallel worker."""
+    if t_dict.get("prior_response_messages") is None:
+        return {}
+    return {
+        "prior_response_messages": t_dict["prior_response_messages"],
+        "use_recorded_prior_response": t_dict["use_recorded_prior_response"],
+    }
+
+
+def _finalize_live_turns(conversations: list[Conversation]) -> None:
+    """Pin live-response output to its recorded length and log the turn split.
+
+    Live responses replace the recorded ones in later prompts, so their length
+    must match the recording (``max_tokens``) for prompt lengths and load to
+    match recorded-response replay. ``WEKA_LIVE_NATURAL_STOP`` lets the model
+    stop by itself instead (``max_tokens`` stays as the cap); the per-turn
+    value overrides the scenario's endpoint-level ``ignore_eos=true``.
+    """
+    ignore_eos = not Environment.DATASET.WEKA_LIVE_NATURAL_STOP
+    live = recorded = reset = 0
+    for conv in conversations:
+        for k, turn in enumerate(conv.turns):
+            turn.extra_body = {**(turn.extra_body or {}), "ignore_eos": ignore_eos}
+            if k == 0:
+                continue
+            if turn.reset_context:
+                reset += 1
+            elif turn.use_recorded_prior_response:
+                recorded += 1
+            else:
+                live += 1
+    _logger.info(
+        f"WekaTraceLoader: live responses: {live} turns thread the live "
+        f"response, {recorded} thread the recorded one (shorter prompt or "
+        f"clamped assistant), {reset} re-send the recorded prefix (context cut); "
+        f"ignore_eos={ignore_eos}"
+    )
 
 
 def _hash_list_lcp(a: list[int], b: list[int]) -> int:
@@ -822,6 +863,15 @@ class WekaTraceLoader(HashIdsPromptSynthesisMixin, BaseFileLoader):
             cap_seconds=self._inter_turn_delay_cap_seconds
         )
         self._tool_shaped_messages = Environment.DATASET.WEKA_TOOL_SHAPED_MESSAGES
+        self._live_responses = Environment.DATASET.WEKA_LIVE_ASSISTANT_RESPONSES
+        if self._live_responses and self._tool_shaped_messages:
+            raise ValueError(
+                "AIPERF_DATASET_WEKA_LIVE_ASSISTANT_RESPONSES and "
+                "AIPERF_DATASET_WEKA_TOOL_SHAPED_MESSAGES are incompatible: "
+                "tool-shaped turns pair each tool result with a synthetic "
+                "tool call on the recorded assistant message, which live "
+                "responses replace."
+            )
 
     def _block_size_for_trace(self, trace: WekaTrace) -> int:
         """Resolve block_size with precedence: user-override > trace-declared > 64.
@@ -848,11 +898,17 @@ class WekaTraceLoader(HashIdsPromptSynthesisMixin, BaseFileLoader):
         which (a) matches the per-turn ``raw_messages`` shape this loader now
         emits and (b) correctly bypasses the preformat fast path in
         ``DatasetManager`` (deltas need at-request-time accumulation).
+        ``WEKA_LIVE_ASSISTANT_RESPONSES`` selects ``DELTAS_WITHOUT_RESPONSES``
+        so the server's own responses are threaded into later turns.
         """
+        if Environment.DATASET.WEKA_LIVE_ASSISTANT_RESPONSES:
+            return ConversationContextMode.DELTAS_WITHOUT_RESPONSES
         return ConversationContextMode.DELTAS_WITH_RESPONSES
 
     def _resolved_context_mode(self) -> ConversationContextMode:
         """Per-instance counterpart to ``get_default_context_mode``."""
+        if self._live_responses:
+            return ConversationContextMode.DELTAS_WITHOUT_RESPONSES
         return ConversationContextMode.DELTAS_WITH_RESPONSES
 
     @classmethod
@@ -1504,6 +1560,8 @@ class WekaTraceLoader(HashIdsPromptSynthesisMixin, BaseFileLoader):
             self.prompt_generator._cache.clear()
 
         _install_replay_dependencies(conversations)
+        if self._live_responses:
+            _finalize_live_turns(conversations)
 
         from aiperf.common.models import DatasetMetadata
         from aiperf.common.validators.orchestrator_v1 import (
@@ -1607,6 +1665,7 @@ class WekaTraceLoader(HashIdsPromptSynthesisMixin, BaseFileLoader):
                 decode_tokens_to_text=self._decode_tokens_to_text,
                 bpe_stable_terminator_tokens=self.bpe_stable_terminator_tokens,
                 tool_shaped_messages=self._tool_shaped_messages,
+                live_responses=self._live_responses,
             )
 
             # First pass: emit turns from normal requests; track outer-index → turn-pos.
@@ -1686,6 +1745,7 @@ class WekaTraceLoader(HashIdsPromptSynthesisMixin, BaseFileLoader):
                         max_tokens=self._cap_output(req),
                         raw_messages=delta.delta_messages,
                         reset_context=delta.reset_context,
+                        **delta.live_fields(),
                         theoretical_prefix_cache_hit_blocks=theoretical_hit_blocks,
                         theoretical_prefix_cache_total_blocks=theoretical_total_blocks,
                         input_kind=input_kind,
@@ -1913,6 +1973,7 @@ class WekaTraceLoader(HashIdsPromptSynthesisMixin, BaseFileLoader):
                 decode_tokens_to_text=self._decode_tokens_to_text,
                 bpe_stable_terminator_tokens=self.bpe_stable_terminator_tokens,
                 tool_shaped_messages=self._tool_shaped_messages,
+                live_responses=self._live_responses,
             )
             child_conv = Conversation(
                 session_id=cp.session_id,
@@ -1991,6 +2052,7 @@ class WekaTraceLoader(HashIdsPromptSynthesisMixin, BaseFileLoader):
                         ),
                         raw_messages=child_delta.delta_messages,
                         reset_context=child_delta.reset_context,
+                        **child_delta.live_fields(),
                         theoretical_prefix_cache_hit_blocks=theoretical_hit_blocks,
                         theoretical_prefix_cache_total_blocks=theoretical_total_blocks,
                         input_kind=input_kind,
@@ -2083,6 +2145,7 @@ class WekaTraceLoader(HashIdsPromptSynthesisMixin, BaseFileLoader):
                     max_tokens=self._cap_output(req),
                     raw_messages=delta.delta_messages,
                     reset_context=delta.reset_context,
+                    **delta.live_fields(),
                     theoretical_prefix_cache_hit_blocks=hit_blocks,
                     theoretical_prefix_cache_total_blocks=total_blocks,
                     input_kind=input_kind,
@@ -2101,6 +2164,7 @@ class WekaTraceLoader(HashIdsPromptSynthesisMixin, BaseFileLoader):
             decode_tokens_to_text=self._decode_tokens_to_text,
             bpe_stable_terminator_tokens=self.bpe_stable_terminator_tokens,
             tool_shaped_messages=self._tool_shaped_messages,
+            live_responses=self._live_responses,
         )
 
     def _flat_turn_timing(
@@ -2237,6 +2301,7 @@ class WekaTraceLoader(HashIdsPromptSynthesisMixin, BaseFileLoader):
                     think_time_only=think_time_only,
                     model_map=model_map_per_trace.get(plan.trace_id, {}),
                     tool_shaped_messages=self._tool_shaped_messages,
+                    live_responses=self._live_responses,
                     block_size=plan.block_size,
                 )
             )
@@ -2488,6 +2553,7 @@ class WekaTraceLoader(HashIdsPromptSynthesisMixin, BaseFileLoader):
                         max_tokens=t_dict["max_tokens"],
                         raw_messages=t_dict["raw_messages"],
                         reset_context=t_dict["reset_context"],
+                        **_live_turn_fields(t_dict),
                         theoretical_prefix_cache_hit_blocks=t_dict[
                             "theoretical_prefix_cache_hit_blocks"
                         ],
@@ -2548,6 +2614,7 @@ class WekaTraceLoader(HashIdsPromptSynthesisMixin, BaseFileLoader):
                             max_tokens=t_dict["max_tokens"],
                             raw_messages=t_dict["raw_messages"],
                             reset_context=t_dict["reset_context"],
+                            **_live_turn_fields(t_dict),
                             theoretical_prefix_cache_hit_blocks=t_dict[
                                 "theoretical_prefix_cache_hit_blocks"
                             ],

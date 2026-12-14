@@ -83,6 +83,8 @@ class _WekaParentTurnDict(TypedDict):
     theoretical_prefix_cache_hit_blocks: int
     theoretical_prefix_cache_total_blocks: int
     input_kind: str | None
+    prior_response_messages: NotRequired[list[dict[str, str]]]
+    use_recorded_prior_response: NotRequired[bool]
 
 
 class _WekaBranchDict(TypedDict):
@@ -253,6 +255,7 @@ class _WekaTraceTask:
     model_map: dict[str, str]
     block_size: int
     tool_shaped_messages: bool = False
+    live_responses: bool = False
 
 
 @dataclass(slots=True)
@@ -391,6 +394,7 @@ def _process_task(task: _WekaTraceTask) -> _WekaProcessTaskResult:
         decode_tokens_to_text=parent_decode_text,
         bpe_stable_terminator_tokens=state.bpe_stable_terminator_tokens,
         tool_shaped_messages=task.tool_shaped_messages,
+        live_responses=task.live_responses,
     )
 
     parent_turns: list[_WekaParentTurnDict] = []
@@ -467,6 +471,7 @@ def _process_task(task: _WekaTraceTask) -> _WekaProcessTaskResult:
                 "max_tokens": req["capped_output_length"],
                 "raw_messages": parent_delta.delta_messages,
                 "reset_context": parent_delta.reset_context,
+                **parent_delta.live_fields(),
                 "theoretical_prefix_cache_hit_blocks": theoretical_hit_blocks,
                 "theoretical_prefix_cache_total_blocks": theoretical_total_blocks,
                 "input_kind": req.get("input_kind"),
@@ -626,6 +631,7 @@ def _process_task(task: _WekaTraceTask) -> _WekaProcessTaskResult:
             decode_tokens_to_text=child_decode_text,
             bpe_stable_terminator_tokens=state.bpe_stable_terminator_tokens,
             tool_shaped_messages=task.tool_shaped_messages,
+            live_responses=task.live_responses,
         )
 
         child_turns: list[_WekaParentTurnDict] = []
@@ -698,6 +704,7 @@ def _process_task(task: _WekaTraceTask) -> _WekaProcessTaskResult:
                     ),
                     "raw_messages": child_delta.delta_messages,
                     "reset_context": child_delta.reset_context,
+                    **child_delta.live_fields(),
                     "theoretical_prefix_cache_hit_blocks": theoretical_hit_blocks,
                     "theoretical_prefix_cache_total_blocks": theoretical_total_blocks,
                     "input_kind": creq.get("input_kind"),

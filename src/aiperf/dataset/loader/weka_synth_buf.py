@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from aiperf.common.aiperf_logger import AIPerfLogger
 
@@ -39,6 +39,23 @@ class TurnDelta:
 
     delta_messages: list[dict[str, str]]
     reset_context: bool
+    prior_response_messages: list[dict[str, str]] | None = None
+    """Live-response mode only: the recorded assistant messages answering the
+    previous turn, omitted from ``delta_messages`` so the live response takes
+    their place. None for turns that re-send their recorded prefix."""
+    use_recorded_prior_response: bool = False
+    """Live-response mode only: thread ``prior_response_messages`` instead of
+    the live response, because the recorded prompt does not hold the full
+    previous output."""
+
+    def live_fields(self) -> dict[str, Any]:
+        """Turn kwargs for live-response mode; empty for recorded replay."""
+        if self.prior_response_messages is None:
+            return {}
+        return {
+            "prior_response_messages": self.prior_response_messages,
+            "use_recorded_prior_response": self.use_recorded_prior_response,
+        }
 
 
 @dataclass
@@ -105,10 +122,16 @@ class ConversationReconstructor:
     tool_shaped_messages: bool = False
     """When True, ``turn_delta`` emits marked tool-result user segments in
     the OpenAI tool-call wire shape (see weka_tool_shape)."""
+    live_responses: bool = False
+    """When True, ``turn_delta`` emits live-response deltas: a turn whose
+    recorded prompt appends to its parent's sends only its new user content
+    (the live response replaces the recorded assistant segment); any other
+    turn re-sends its full recorded prefix with ``reset_context``."""
     _segments: list[RoleSegment] = field(default_factory=list)
     _emitted_segment_count: int = 0
     _last_disturbance_at: int | None = None
     _turn_index: int = 0
+    _live_delta: TurnDelta | None = None
     _trailing_non_user_turns: list[int] = field(default_factory=list)
     """Turn indices whose segment list could NOT be made to end with a user
     block. The wire invariant (every turn ends with a user message) is
@@ -308,6 +331,8 @@ class ConversationReconstructor:
         byte-exact ``sum(seg.tokens) == curr_in_tokens`` invariant.
         """
         bs = self.block_size
+        prev_ends_with_user = bool(self._segments) and self._segments[-1].role == "user"
+        prev_blocks = sum(seg.block_count for seg in self._segments)
         # Single source of truth for this turn's block accounting (covered
         # blocks, LCP, new-region size, synth tail), shared with the Pass-1
         # planner ``compute_asst_block_caps`` so the two never drift.
@@ -400,7 +425,50 @@ class ConversationReconstructor:
                 )
             )
 
+        self._live_delta = None
+        if (
+            self.live_responses
+            and prev_ends_with_user
+            and lcp >= prev_blocks
+            and len(user_tokens) > 0
+        ):
+            self._live_delta = self._live_append_delta(
+                asst_blocks=asst_blocks,
+                asst_blocks_target=asst_blocks_target,
+                shorter_prompt=curr_in_tokens < prev_in_tokens + prev_out_tokens,
+            )
+
         self._assert_trailing_user()
+
+    def _live_append_delta(
+        self, *, asst_blocks: int, asst_blocks_target: int, shorter_prompt: bool
+    ) -> TurnDelta:
+        """Live delta for a turn that only stripped its parent's partial tail.
+
+        The truncation kept every recorded block of the parent's prompt, so
+        the live conversation (parent prompt as sent, then the live response)
+        is a prefix of this turn's prompt: the turn sends just its new user
+        segment. The recorded assistant segment rides along for seeding. When
+        the recorded prompt holds less than the full previous output
+        (``shorter_prompt``: reasoning stripped or compaction; or the
+        assistant segment was clamped below ``ceil(prev_out / bs)`` blocks),
+        the recorded response is threaded instead of the live one so the
+        prompt keeps its recorded length.
+        """
+        user_seg = self._segments[-1]
+        if asst_blocks > 0:
+            asst_seg = self._segments[-2]
+            prior = [{"role": asst_seg.role, "content": asst_seg.content}]
+        else:
+            prior = []
+        return TurnDelta(
+            delta_messages=[{"role": user_seg.role, "content": user_seg.content}],
+            reset_context=False,
+            prior_response_messages=prior,
+            use_recorded_prior_response=(
+                shorter_prompt or asst_blocks == 0 or asst_blocks != asst_blocks_target
+            ),
+        )
 
     def _assert_trailing_user(self) -> None:
         """Record (and warn once) when the segment list does not end with a user.
@@ -448,7 +516,13 @@ class ConversationReconstructor:
 
         Updates ``_emitted_segment_count`` to ``len(self._segments)`` on
         return. Clears ``_last_disturbance_at`` to ``None``.
+
+        With ``live_responses`` every turn after the first is either the live
+        append delta built by ``advance_turn`` or a full re-emission of the
+        recorded prefix with ``reset_context=True``.
         """
+        if self.live_responses:
+            return self._live_turn_delta()
         disturbed_emitted = (
             self._last_disturbance_at is not None
             and self._last_disturbance_at < self._emitted_segment_count
@@ -478,6 +552,20 @@ class ConversationReconstructor:
         self._emitted_segment_count = len(self._segments)
         self._last_disturbance_at = None
         return TurnDelta(delta_messages=messages, reset_context=reset)
+
+    def _live_turn_delta(self) -> TurnDelta:
+        live_delta = self._live_delta
+        if live_delta is None:
+            live_delta = TurnDelta(
+                delta_messages=[
+                    {"role": seg.role, "content": seg.content} for seg in self._segments
+                ],
+                reset_context=self._emitted_segment_count != 0,
+            )
+        self._emitted_segment_count = len(self._segments)
+        self._last_disturbance_at = None
+        self._live_delta = None
+        return live_delta
 
     def snapshot_messages(self) -> list[dict[str, str]]:
         """Return the current synth_buf as a list of OpenAI-style chat messages.
