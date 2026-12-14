@@ -1,0 +1,50 @@
+name: Kimi Code Review
+
+# Reviews every pull request with Dawnfire-AI/kimi-code-review-action (K3.1 on
+# the public flashflame gateway; no repository secrets).
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened]
+
+concurrency:
+  group: kimi-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      # contents: write only because resolveReviewThread requires it; the
+      # action checks out with persist-credentials: false and cannot edit.
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Review
+        uses: Dawnfire-AI/kimi-code-review-action@v1
+        with:
+          design-doc: CLAUDE.md
+          review-priorities: |
+            This is Dawnfire's fork of AIPerf, used to benchmark inference
+            servers (AgentX trace replay). Consult the root CLAUDE.md.
+
+            1. **Measurement fidelity.** Flag anything that can make a
+               benchmark number wrong without an error: a request that differs
+               from what the mode says it sends, a recorded value silently
+               replaced by a live one (or the reverse), a token or length
+               count off by a template or a boundary, a cache key that lets
+               two different datasets share a cache entry, or a mode whose
+               results could be mixed with another mode's.
+            2. **Defaults unchanged.** With the new env vars off, the request
+               bodies, datasets and metrics must be byte-for-byte what they
+               were. Flag any change that reaches the default path.
+            3. **Wire format.** Messages threaded back to the server must be a
+               valid OpenAI chat payload for the field names servers use
+               (content, reasoning_content / reasoning, tool_calls), for
+               streaming and non-streaming responses.
+            4. **Tests.** Each behaviour change has a test that fails without
+               it.
