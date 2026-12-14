@@ -415,8 +415,10 @@ class _DatasetSettings(BaseSettings):
         "assistant output into later turns instead of the recorded responses: "
         "conversations use DELTAS_WITHOUT_RESPONSES, a turn whose recorded "
         "prompt appends to its parent's (prompt + output) sends only its new "
-        "non-assistant content after the live response, every turn sets "
-        "ignore_eos so the live output keeps the recorded length, and a "
+        "non-assistant content after the live response (the complete "
+        "assistant message: reasoning_content, content and tool_calls), every "
+        "turn sets ignore_eos so the live output keeps the recorded length "
+        "(see WEKA_LIVE_NATURAL_STOP), and a "
         "session started mid-trajectory is seeded with the recorded "
         "responses. Turns whose recorded prompt is shorter than parent prompt "
         "+ output (thinking stripped, compaction) thread the recorded "
@@ -425,6 +427,17 @@ class _DatasetSettings(BaseSettings):
         "not comparable with recorded-response replay. Incompatible with "
         "WEKA_TOOL_SHAPED_MESSAGES. Default False keeps recorded-response "
         "replay unchanged.",
+    )
+    WEKA_LIVE_NATURAL_STOP: bool = Field(
+        default=False,
+        description="With WEKA_LIVE_ASSISTANT_RESPONSES, sends ignore_eos=false "
+        "instead of true, so each live response ends where the model stops "
+        "(max_tokens stays the recorded length as a cap). Output forced past "
+        "the model's own stop does not re-tokenize to the generated tokens, "
+        "so a server cache of the generated output (prompt + response KV) "
+        "cannot hit on the next turn; this mode measures such caches. "
+        "Prompt lengths and load drift from the recording. No effect without "
+        "WEKA_LIVE_ASSISTANT_RESPONSES.",
     )
     WEKA_SEAM_MAX_GAP_SECONDS: float = Field(
         ge=0.0,

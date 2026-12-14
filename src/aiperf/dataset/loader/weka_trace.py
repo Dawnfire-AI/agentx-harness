@@ -173,12 +173,15 @@ def _finalize_live_turns(conversations: list[Conversation]) -> None:
 
     Live responses replace the recorded ones in later prompts, so their length
     must match the recording (``max_tokens``) for prompt lengths and load to
-    match recorded-response replay.
+    match recorded-response replay. ``WEKA_LIVE_NATURAL_STOP`` lets the model
+    stop by itself instead (``max_tokens`` stays as the cap); the per-turn
+    value overrides the scenario's endpoint-level ``ignore_eos=true``.
     """
+    ignore_eos = not Environment.DATASET.WEKA_LIVE_NATURAL_STOP
     live = recorded = reset = 0
     for conv in conversations:
         for k, turn in enumerate(conv.turns):
-            turn.extra_body = {**(turn.extra_body or {}), "ignore_eos": True}
+            turn.extra_body = {**(turn.extra_body or {}), "ignore_eos": ignore_eos}
             if k == 0:
                 continue
             if turn.reset_context:
@@ -190,7 +193,8 @@ def _finalize_live_turns(conversations: list[Conversation]) -> None:
     _logger.info(
         f"WekaTraceLoader: live responses: {live} turns thread the live "
         f"response, {recorded} thread the recorded one (shorter prompt or "
-        f"clamped assistant), {reset} re-send the recorded prefix (context cut)"
+        f"clamped assistant), {reset} re-send the recorded prefix (context cut); "
+        f"ignore_eos={ignore_eos}"
     )
 
 

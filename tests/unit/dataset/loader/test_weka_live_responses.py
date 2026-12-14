@@ -195,6 +195,23 @@ def test_loader_live_mode_emits_no_assistant_segments_on_append_turns(
     assert live_turns > 0
 
 
+def test_loader_live_natural_stop_sends_ignore_eos_false(
+    live_env, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(
+        env_mod.Environment.DATASET,
+        "WEKA_LIVE_NATURAL_STOP",
+        True,
+        raising=False,
+    )
+    convs = _convert(_loader(tmp_path))
+    assert convs
+    for conv in convs:
+        for turn in conv.turns:
+            assert turn.extra_body == {"ignore_eos": False}
+            assert turn.max_tokens is not None
+
+
 def test_loader_live_mode_rejects_tool_shaped_messages(live_env, monkeypatch, tmp_path):
     monkeypatch.setattr(
         env_mod.Environment.DATASET,
