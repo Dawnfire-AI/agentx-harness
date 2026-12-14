@@ -824,6 +824,13 @@ def _settings_payload_from_run(run: BenchmarkRun) -> dict[str, object]:
         "weka_aux_reduction_ratio": Environment.DATASET.WEKA_AUX_REDUCTION_RATIO,
         "weka_worker_group_min": Environment.DATASET.WEKA_WORKER_GROUP_MIN,
         "weka_tool_shaped_messages": (Environment.DATASET.WEKA_TOOL_SHAPED_MESSAGES),
+        # Live-response replay rewrites every turn's raw_messages and context
+        # mode. Keyed only when on so the default key stays stable.
+        **(
+            {"weka_live_assistant_responses": True}
+            if Environment.DATASET.WEKA_LIVE_ASSISTANT_RESPONSES
+            else {}
+        ),
         # Join-seam stitching knobs: gate whether a far-future continuation is
         # stitched onto an existing LCP chain vs spawned as a new conversation
         # (weka_trace.py -> detect_agent_chains), so they change session

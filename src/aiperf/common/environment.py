@@ -409,6 +409,23 @@ class _DatasetSettings(BaseSettings):
         "legacy traces are unaffected. Default False keeps the byte-exact "
         "plain-user replay shape.",
     )
+    WEKA_LIVE_ASSISTANT_RESPONSES: bool = Field(
+        default=False,
+        description="When True, WekaTraceLoader threads the server's own "
+        "assistant output into later turns instead of the recorded responses: "
+        "conversations use DELTAS_WITHOUT_RESPONSES, a turn whose recorded "
+        "prompt appends to its parent's (prompt + output) sends only its new "
+        "non-assistant content after the live response, every turn sets "
+        "ignore_eos so the live output keeps the recorded length, and a "
+        "session started mid-trajectory is seeded with the recorded "
+        "responses. Turns whose recorded prompt is shorter than parent prompt "
+        "+ output (thinking stripped, compaction) thread the recorded "
+        "response instead of the live one; turns that cut into earlier "
+        "context (reset_context) re-send the recorded prefix. Results are "
+        "not comparable with recorded-response replay. Incompatible with "
+        "WEKA_TOOL_SHAPED_MESSAGES. Default False keeps recorded-response "
+        "replay unchanged.",
+    )
     WEKA_SEAM_MAX_GAP_SECONDS: float = Field(
         ge=0.0,
         default=3600.0,

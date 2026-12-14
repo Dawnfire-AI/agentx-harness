@@ -275,6 +275,14 @@ class TurnMetadata(AIPerfBaseModel):
             "dataset loader did not provide the signal."
         ),
     )
+    has_recorded_prior_response: bool = Field(
+        default=False,
+        description=(
+            "Whether the turn carries the recorded response to its previous "
+            "turn (``Turn.prior_response_messages``), so a session that starts "
+            "at this turn can be seeded with recorded responses."
+        ),
+    )
 
 
 class Turn(AIPerfBaseModel):
@@ -434,6 +442,28 @@ class Turn(AIPerfBaseModel):
             "already carries a self-contained array)."
         ),
     )
+    prior_response_messages: list[dict[str, Any]] | None = Field(
+        default=None,
+        description=(
+            "Recorded assistant messages that answered the previous turn, for "
+            "DELTAS_WITHOUT_RESPONSES datasets whose turns omit them so the "
+            "live response takes their place. The session threads them in "
+            "place of a live response that is missing (a session started "
+            "mid-trajectory, a failed request) or when "
+            "``use_recorded_prior_response`` is set. None when the turn's "
+            "raw_messages are self-contained or the dataset has no recording."
+        ),
+    )
+    use_recorded_prior_response: bool = Field(
+        default=False,
+        description=(
+            "When True, the session replaces the previous turn's live "
+            "response with ``prior_response_messages`` before this turn. Set "
+            "by loaders whose recorded prompt does not contain the full "
+            "previous output (e.g. reasoning stripped), so the prompt keeps "
+            "its recorded length."
+        ),
+    )
     theoretical_prefix_cache_hit_blocks: int | None = Field(
         default=None,
         ge=0,
@@ -482,6 +512,7 @@ class Turn(AIPerfBaseModel):
                 self.theoretical_prefix_cache_total_blocks
             ),
             input_kind=self.input_kind,
+            has_recorded_prior_response=self.prior_response_messages is not None,
         )
 
 

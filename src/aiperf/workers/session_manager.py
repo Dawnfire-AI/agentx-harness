@@ -85,6 +85,13 @@ class UserSession(AIPerfBaseModel):
         "``release_fork_child``. Eviction (``evict_if_unpinned``) is a "
         "no-op while this is non-zero.",
     )
+    live_response_stored: bool = Field(
+        default=False,
+        description="Whether ``turn_list`` ends with a live response stored "
+        "for the most recent turn. Read by ``advance_turn`` under "
+        "``DELTAS_WITHOUT_RESPONSES`` to decide whether the next turn's "
+        "``prior_response_messages`` must stand in for (or replace) it.",
+    )
     pending_fork_eviction: bool = Field(
         default=False,
         description="When True, the parent's terminal turn has already "
@@ -134,19 +141,61 @@ class UserSession(AIPerfBaseModel):
             # the endpoint's build_messages reproduces the full chat prefix
             # from the trace's pre-canned delta turns.
             #
-            # ``DELTAS_WITHOUT_RESPONSES`` is left unchanged: that mode
-            # captures live responses via ``store_response`` and assumes
-            # linear traversal; pre-seeding from trace turns would inject
-            # placeholder responses that the live-capture flow never wrote.
+            # ``DELTAS_WITHOUT_RESPONSES`` captures live responses via
+            # ``store_response`` and assumes linear traversal. Only turns that
+            # carry the recorded response (``prior_response_messages``) are
+            # seeded on a skip-ahead or have a missing/overridden live
+            # response replaced; other datasets are left unchanged.
             if (
                 self.context_mode == ConversationContextMode.DELTAS_WITH_RESPONSES
                 and len(self.turn_list) < turn_index
             ):
                 for missing_idx in range(len(self.turn_list), turn_index):
                     self.turn_list.append(self.conversation.turns[missing_idx])
+            elif self.context_mode == ConversationContextMode.DELTAS_WITHOUT_RESPONSES:
+                self._thread_prior_response(turn_index)
             self.turn_list.append(turn)
+            self.live_response_stored = False
         self.turn_index = turn_index
         return turn
+
+    def _thread_prior_response(self, turn_index: int) -> None:
+        """Place the response to the previous turn ahead of ``turn_index``.
+
+        Only acts on turns that carry ``prior_response_messages`` (datasets
+        that record responses but replay live ones); other datasets keep the
+        plain live-capture flow. A session started mid-trajectory is seeded
+        with turns ``0..turn_index - 1`` and the recorded responses between
+        them. A missing live response (seeded start, failed request) is
+        replaced by the recorded one, and so is a stored live response when
+        the turn sets ``use_recorded_prior_response``.
+        """
+        turns = self.conversation.turns
+        turn = turns[turn_index]
+        if not self.turn_list and turn_index > 0:
+            if not any(
+                t.prior_response_messages is not None for t in turns[1 : turn_index + 1]
+            ):
+                return
+            for idx in range(turn_index):
+                if idx > 0:
+                    self._append_recorded_response(turns[idx])
+                self.turn_list.append(turns[idx])
+            self.live_response_stored = False
+        if turn.prior_response_messages is None or turn.reset_context:
+            return
+        if self.live_response_stored and turn.use_recorded_prior_response:
+            self.turn_list.pop()
+            self.live_response_stored = False
+        if not self.live_response_stored and self.turn_list:
+            self._append_recorded_response(turn)
+
+    def _append_recorded_response(self, turn: Turn) -> None:
+        if turn.prior_response_messages is None or turn.reset_context:
+            return
+        self.turn_list.append(
+            Turn(role="assistant", raw_messages=list(turn.prior_response_messages))
+        )
 
     def should_store_response(self) -> bool:
         """Whether assistant responses should be stored based on context mode.
@@ -161,6 +210,7 @@ class UserSession(AIPerfBaseModel):
         Store the response for the turn.
         """
         self.turn_list.append(response_turn)
+        self.live_response_stored = True
 
 
 class UserSessionManager:
