@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import Any
 
 from aiperf.common.enums import CreditPhase
+from aiperf.common.environment import Environment
 from aiperf.common.models import (
     BaseResponseData,
     Image,
@@ -203,6 +204,7 @@ class ChatEndpoint(BaseEndpoint):
         """Parse chat responses and collect replay fields in one JSON pass."""
         parsed_responses: list[ParsedResponse] = []
         content_parts: list[str] = []
+        reasoning_parts: dict[str, list[str]] = {}
         tool_calls_by_index: dict[int, dict[str, Any]] = {}
 
         for response in record.responses:
@@ -223,25 +225,48 @@ class ChatEndpoint(BaseEndpoint):
                 choices[0],
                 content_parts,
                 tool_calls_by_index,
+                reasoning_parts=reasoning_parts,
             )
 
         record._parsed_responses_cache = parsed_responses
         if not capture_assistant_turn:
             return parsed_responses, None
+        return parsed_responses, self._build_replay_assistant_turn(
+            parsed_responses, content_parts, reasoning_parts, tool_calls_by_index
+        )
 
-        if not tool_calls_by_index:
-            return parsed_responses, self._build_assistant_turn_from_parsed(
-                parsed_responses
-            )
+    def _build_replay_assistant_turn(
+        self,
+        parsed_responses: list[ParsedResponse],
+        content_parts: list[str],
+        reasoning_parts: dict[str, list[str]],
+        tool_calls_by_index: dict[int, dict[str, Any]],
+    ) -> Turn | None:
+        """Assistant turn for replay: text-only, or the raw message when it
+        carries ``tool_calls`` or (live replay) reasoning."""
+        # Live replay re-sends the whole assistant message, reasoning included,
+        # as thinking models (Kimi K3.1, interleaved-thinking templates) require;
+        # dropping it changes the next prompt's tokens and defeats any server
+        # cache of the generated output.
+        keep_reasoning = bool(
+            Environment.DATASET.WEKA_LIVE_ASSISTANT_RESPONSES and reasoning_parts
+        )
+        if not tool_calls_by_index and not keep_reasoning:
+            return self._build_assistant_turn_from_parsed(parsed_responses)
 
         text = "".join(content_parts)
-        tool_calls = [tool_calls_by_index[k] for k in sorted(tool_calls_by_index)]
-        assistant_msg: dict[str, Any] = {
-            "role": "assistant",
-            "content": text if text else None,
-            "tool_calls": tool_calls,
-        }
-        return parsed_responses, Turn(role="assistant", raw_messages=[assistant_msg])
+        assistant_msg: dict[str, Any] = {"role": "assistant"}
+        if keep_reasoning:
+            for key, parts in reasoning_parts.items():
+                assistant_msg[key] = "".join(parts)
+            assistant_msg["content"] = text
+        else:
+            assistant_msg["content"] = text if text else None
+        if tool_calls_by_index:
+            assistant_msg["tool_calls"] = [
+                tool_calls_by_index[k] for k in sorted(tool_calls_by_index)
+            ]
+        return Turn(role="assistant", raw_messages=[assistant_msg])
 
     def extract_chat_response_data(
         self, json_obj: JsonObject
@@ -347,6 +372,8 @@ class ChatEndpoint(BaseEndpoint):
         choice: dict[str, Any],
         content_parts: list[str],
         tool_calls_by_index: dict[int, dict[str, Any]],
+        *,
+        reasoning_parts: dict[str, list[str]] | None = None,
     ) -> None:
         """Fold one ``choices[0]`` entry into the running assistant accumulators.
 
@@ -361,6 +388,7 @@ class ChatEndpoint(BaseEndpoint):
             msg = choice.get("message") or {}
             if isinstance(msg.get("content"), str):
                 content_parts.append(msg["content"])
+            ChatEndpoint._absorb_reasoning(msg, reasoning_parts)
             for tc in msg.get("tool_calls") or []:
                 idx = tc.get("index", len(tool_calls_by_index))
                 tool_calls_by_index[idx] = {k: v for k, v in tc.items() if k != "index"}
@@ -373,11 +401,25 @@ class ChatEndpoint(BaseEndpoint):
             delta = choice.get("delta") or {}
             if isinstance(delta.get("content"), str):
                 content_parts.append(delta["content"])
+            ChatEndpoint._absorb_reasoning(delta, reasoning_parts)
             for tc_delta in delta.get("tool_calls") or []:
                 ChatEndpoint._merge_tool_call_delta(tc_delta, tool_calls_by_index)
             ChatEndpoint._merge_legacy_function_call_delta(
                 delta.get("function_call"), tool_calls_by_index
             )
+
+    @staticmethod
+    def _absorb_reasoning(
+        data: dict[str, Any], reasoning_parts: dict[str, list[str]] | None
+    ) -> None:
+        """Accumulate reasoning text under the field name the server used."""
+        if reasoning_parts is None:
+            return
+        for key in ("reasoning_content", "reasoning"):
+            value = data.get(key)
+            if isinstance(value, str) and value:
+                reasoning_parts.setdefault(key, []).append(value)
+                return
 
     @staticmethod
     def _absorb_legacy_function_call(

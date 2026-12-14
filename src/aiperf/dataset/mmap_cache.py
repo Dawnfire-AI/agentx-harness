@@ -831,6 +831,13 @@ def _settings_payload_from_run(run: BenchmarkRun) -> dict[str, object]:
             if Environment.DATASET.WEKA_LIVE_ASSISTANT_RESPONSES
             else {}
         ),
+        # Natural stop changes the per-turn ignore_eos baked into extra_body.
+        **(
+            {"weka_live_natural_stop": True}
+            if Environment.DATASET.WEKA_LIVE_ASSISTANT_RESPONSES
+            and Environment.DATASET.WEKA_LIVE_NATURAL_STOP
+            else {}
+        ),
         # Join-seam stitching knobs: gate whether a far-future continuation is
         # stitched onto an existing LCP chain vs spawned as a new conversation
         # (weka_trace.py -> detect_agent_chains), so they change session
